@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Job Lookup
 // @namespace    bpo-job-lookup
-// @version      2.4
-// @description  Tra cứu job/tài khoản/cuboid — chỉ chạy trên nền tảng Appen (global-autolabeling-service.evad.xiaomi.srv), giao diện chỉ hiện ở trang BPO Job List
+// @version      2.5
+// @description  no
 // @match        *://global-autolabeling-service.evad.xiaomi.srv/*
 // @run-at       document-start
 // @grant        GM_getValue
@@ -668,9 +668,8 @@
     else if (!a.length) body = '<div class="w">Không có bài.</div>';
     else body = (a.note ? '<div class="w">' + esc(a.note) + '</div>' : '') + '<div><b>Còn ' + a.length + ' bài' + '</b></div><div class="s"><table><tr><th>ID</th><th>Tên tài khoản</th><th>Cuboid <button class="cp" data-copy="' + esc(j.id) + '" title="Copy cột Cuboid theo thứ tự">📋</button></th></tr>' +
       a.map(function (x) { return '<tr><td>' + esc(x.id) + '</td><td>' + (x.name ? esc(x.name) : '<span style="color:#98a2b3">—</span>') + '</td><td>' + (x.cub == null ? '' : esc(x.cub)) + '</td></tr>'; }).join('') + '</table></div>';
-    var pm = j.id ? j.id.match(/^G(\d+)-F(\d+)-/) : null;
-    var cycle = CFG.CYCLE[role.toLowerCase()];
-    var dcUrl = (pm && cycle != null) ? ORI() + '/appen/mashup/ssr/data-center?projectId=' + pm[1] + '&flowId=' + pm[2] + '&cycle=' + cycle + '&finished=false' : '';
+    var jn = j.id ? j.id.match(/(\d+)$/) : null;
+    var dcUrl = jn ? ORI() + '/appen/ui#/bpo-job/' + jn[1] + '/data' : '';
     var roleLabel = dcUrl ? '<span class="r rl" data-dc="' + esc(dcUrl) + '" title="Nhấn để mở Data Center" style="cursor:pointer">' + esc(role) + ' ↗</span>' : '<span class="r">' + esc(role) + '</span>';
     return '<div class="j">' + roleLabel + '<div class="m">' + esc(j.id) + ' · ' + esc(j.status) + '</div>' + body + '</div>';
   }
@@ -877,7 +876,7 @@
     $('#bpl-x').onclick = function () { qi.value = ''; this.style.display = 'none'; qi.focus(); };
     $('#bpl-out').addEventListener('click', function (e) {
       var dc = e.target.getAttribute && e.target.getAttribute('data-dc');
-      if (dc) { location.href = dc; return; }
+      if (dc) { window.open(dc, '_blank'); return; }
       var id = e.target.getAttribute && e.target.getAttribute('data-copy'); if (!id) return;
       var vals = [];
       res.forEach(function (g) { ROLES.forEach(function (r) { var j = g.jobs[r.toLowerCase()]; if (j && j.id === id && j.accounts) vals = j.accounts.map(function (x) { return x.cub == null ? '' : x.cub; }); }); });
