@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Task distribution
 // @namespace    https://tampermonkey.net/
-// @version      2.6
+// @version      3.0
 // @description
 // @match        http://global-autolabeling-service.evad.xiaomi.srv/appen/ui*
 // @require      https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js
@@ -45,6 +45,11 @@
       if (!releaseTpl && /\/(project|job)\/.*(\brelease\b|\bassign\b)/i.test(url) && body) {
         const b = JSON.parse(body);
         releaseTpl = { url, body: b };
+        console.log('[TaskDist] Sniffed release endpoint:', url, b);
+      }
+      // Log mọi POST tới backend để dễ tìm endpoint đúng (xem Console của DevTools)
+      if (/\/appen\/backend\//.test(url) && body && /release|assign/i.test(url)) {
+        console.log('[TaskDist] Page called:', url, body);
       }
     } catch (e) { /* bỏ qua */ }
   }
@@ -143,33 +148,18 @@
 
   // Release một bản ghi sang worker mới qua API.
   // Dùng releaseTpl nếu đã sniff được; nếu chưa thì thử các endpoint phổ biến theo thứ tự.
-  async function releaseRecord(recordId, workerId, ctx) {
-    // Nếu đã học được endpoint từ trang, dùng lại với recordId + workerId thay thế
-    if (releaseTpl) {
-      const b = { ...releaseTpl.body, recordId: String(recordId), workerId: String(workerId) };
-      // Thêm context nếu body gốc có các trường này
-      if ('jobId' in releaseTpl.body) b.jobId = ctx.jobId;
-      if ('projectId' in releaseTpl.body) b.projectId = ctx.projectId;
-      if ('flowId' in releaseTpl.body) b.flowId = ctx.flowId;
-      // Trích path từ URL đã sniff (bỏ origin và /appen/backend prefix nếu có)
-      const path = releaseTpl.url.replace(/^.*\/appen\/backend/, '').replace(/^https?:\/\/[^/]+/, '');
-      return api(path, { method: 'POST', body: b });
-    }
-    // Chưa sniff được: thử các endpoint phổ biến theo thứ tự, lưu lại cái thành công
-    const attempts = [
-      { path: '/project/data-pool/data/bpo/release', body: { recordId: String(recordId), workerId: String(workerId), jobId: ctx.jobId, projectId: ctx.projectId, flowId: ctx.flowId, cycle: ctx.cycle } },
-      { path: '/project/data/bpo/release',           body: { recordId: String(recordId), workerId: String(workerId), jobId: ctx.jobId } },
-      { path: '/job/bpo/data/release',               body: { recordId: String(recordId), workerId: String(workerId), jobId: ctx.jobId } },
-    ];
-    for (const a of attempts) {
-      try {
-        const result = await api(a.path, { method: 'POST', body: a.body });
-        releaseTpl = { url: API + a.path, body: a.body }; // nhớ cái thành công
-        return result;
-      } catch (e) {
-        if (a === attempts[attempts.length - 1]) throw e;
-      }
-    }
+  async function releaseRecord(recordId, workerName, ctx) {
+    // Endpoint đúng: /project/data-pool/data/bpo/release
+    // Body dùng reAssignedWorkerName (tên worker) + recordIds (mảng), không dùng workerId
+    const body = {
+      projectId: ctx.projectId,
+      jobId: ctx.jobId,
+      recordIds: [Number(recordId)],
+      reAssignedWorkerName: workerName,
+    };
+    const result = await api('/project/data-pool/data/bpo/release', { method: 'POST', body });
+    releaseTpl = { url: API + '/project/data-pool/data/bpo/release', body };
+    return result;
   }
   // ---- hết khối API ----
 
@@ -1166,6 +1156,9 @@
     let done = 0;
     let failed = 0;
 
+    // Mở iframe nền một lần duy nhất trước vòng lặp, dùng lại cho mọi record cần UI fallback
+    let uiDoc = null;
+
     try {
       const jobId = jobOfHash();
       if (!jobId) throw new Error('Không đọc được jobId từ địa chỉ trang');
@@ -1173,50 +1166,60 @@
 
       for (const j of jobs) {
         if (stopFlag) break;
-        // Tìm workerId theo tên
-        const w = await findWorker(j.to, ctx.jobType);
-        if (!w) { log2(`✗ ${j.id}: không tìm thấy worker "${j.to}"`, 'err'); failed++; continue; }
-
+        // --- Thử API trực tiếp bằng tên worker (không cần findWorker để lấy workerId) ---
+        let apiOk = false;
+        let apiErr = null;
         try {
-          await releaseRecord(j.id, w.workerId, ctx);
+          await releaseRecord(j.id, j.to, ctx);
+          apiOk = true;
+        } catch (e) {
+          apiErr = e;
+        }
+
+        if (apiOk) {
           log2(`✓ ${j.id}: ${j.from || '(trống)'} -> ${j.to}`, 'ok');
           targets.delete(j.id);
           const cached = allRows.get(j.id);
           if (cached) cached.worker = j.to;
           done++;
-        } catch (e) {
-          // Nếu API release thất bại (endpoint chưa đúng), fallback về UI automation cho record này
-          if (!releaseTpl) {
-            log2(`API chưa học được endpoint, chuyển sang UI cho ${j.id}...`, 'info');
-            try {
-              const doc = await dataBg();
-              if (!doc) throw new Error(BG_ERR);
-              D = doc;
-              if (getDialog()) await closeDialog(getDialog());
-              const dlg = await openRelease(j.id);
-              if (!dlg) { log2(`✗ ${j.id}: không còn trên bảng`, 'err'); failed++; continue; }
-              await chooseAssigned(dlg);
-              if (!(await fillWorker(dlg, j.to))) {
-                log2(`✗ ${j.id}: không tìm thấy "${j.to}" trong popup`, 'err'); failed++;
-                await closeDialog(dlg);
-              } else if (await confirmDialog(dlg)) {
-                log2(`✓ ${j.id}: ${j.from || '(trống)'} -> ${j.to} (UI)`, 'ok');
-                targets.delete(j.id);
-                const cached = allRows.get(j.id);
-                if (cached) cached.worker = j.to;
-                done++;
-                await sleep(600);
-              } else {
-                log2(`✗ ${j.id}: popup không đóng sau khi bấm Ok`, 'err'); failed++;
-                await closeDialog(dlg);
-              }
-            } finally {
-              D = document;
-            }
-          } else {
-            log2(`✗ ${j.id}: ${e.message}`, 'err');
-            failed++;
+          continue;
+        }
+
+        // API thất bại hoàn toàn (cả 3 endpoint đều lỗi) -> fallback UI
+        log2(`API lỗi (${apiErr && apiErr.message}), chuyển sang UI cho ${j.id}...`, 'info');
+
+        // --- Fallback UI: mở iframe nền một lần, tái dùng cho các record tiếp theo ---
+        try {
+          if (!uiDoc) {
+            setStat('Đang mở trang nền cho UI fallback...');
+            uiDoc = await dataBg();
+            if (!uiDoc) throw new Error(BG_ERR);
           }
+          D = uiDoc;
+          if (getDialog()) await closeDialog(getDialog());
+          const dlg = await openRelease(j.id);
+          if (!dlg) { log2(`✗ ${j.id}: không còn trên bảng`, 'err'); failed++; D = document; continue; }
+          await chooseAssigned(dlg);
+          if (!(await fillWorker(dlg, j.to))) {
+            log2(`✗ ${j.id}: không tìm thấy "${j.to}" trong popup`, 'err'); failed++;
+            await closeDialog(dlg);
+          } else if (await confirmDialog(dlg)) {
+            log2(`✓ ${j.id}: ${j.from || '(trống)'} -> ${j.to} (UI)`, 'ok');
+            targets.delete(j.id);
+            const cached = allRows.get(j.id);
+            if (cached) cached.worker = j.to;
+            done++;
+            await sleep(400); // đủ để trang render xong trước record tiếp theo
+          } else {
+            log2(`✗ ${j.id}: popup không đóng sau khi bấm Ok`, 'err'); failed++;
+            await closeDialog(dlg);
+          }
+        } catch (e) {
+          log2(`✗ ${j.id}: lỗi UI - ${e.message}`, 'err');
+          failed++;
+          uiDoc = null; // reset để mở lại iframe nếu bị crash
+        } finally {
+          D = document;
         }
       }
     } catch (e) {
