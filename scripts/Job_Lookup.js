@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Job Lookup
 // @namespace    bpo-job-lookup
-// @version      2.5
+// @version      2.6
 // @description  no
 // @match        *://global-autolabeling-service.evad.xiaomi.srv/*
 // @run-at       document-start
@@ -631,6 +631,7 @@
 
   /* ===== 4. GIAO DIỆN ===== */
   var res = [], panel, root, $, CSS_TEXT = '';
+  var _refreshTimer = null, _refreshQuery = '', _refreshRunning = false;
   function esc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
   function css() {
     var s = document.createElement('style');
@@ -744,8 +745,57 @@
       });
     });
   }
+  /* ===== AUTO-REFRESH: cập nhật ID + tên tài khoản mỗi 3 giây, không đụng cuboid ===== */
+  async function refreshAccounts() {
+    if (_refreshRunning || !res.length || !tpl.data) return;
+    _refreshRunning = true;
+    try {
+      var tasks = [];
+      res.forEach(function (g) {
+        ROLES.forEach(function (r) {
+          var j = g.jobs[r.toLowerCase()];
+          if (!j || !j.accounts) return; // chỉ refresh job đã có accounts
+          tasks.push((async function () {
+            try {
+              var jn = j.id.match(/(\d+)$/)[1];
+              var fresh = await fetchAccounts(r, jn, j.id);
+              // So sánh nhanh: nếu không đổi thì bỏ qua render
+              var changed = fresh.length !== j.accounts.length || fresh.some(function (x, i) {
+                return x.id !== j.accounts[i].id || x.name !== j.accounts[i].name;
+              });
+              if (changed) {
+                // Giữ nguyên giá trị cuboid hiện tại — chỉ cập nhật id + name
+                fresh.forEach(function (x, i) {
+                  var old = j.accounts[i];
+                  x.cub = old ? old.cub : undefined;
+                });
+                j.accounts = fresh;
+                render();
+              }
+            } catch (e) { /* bỏ qua lỗi refresh nền */ }
+          })());
+        });
+      });
+      await Promise.all(tasks);
+      lastTs = new Date().toLocaleString('vi-VN');
+      var log = $ && $('#bpl-log'); if (log) log.textContent = 'Dữ liệu lúc ' + lastTs;
+    } finally {
+      _refreshRunning = false;
+    }
+  }
+  function startRefresh(q) {
+    stopRefresh();
+    _refreshQuery = q;
+    _refreshTimer = setInterval(function () { refreshAccounts(); }, 3000);
+  }
+  function stopRefresh() {
+    if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
+    _refreshRunning = false;
+  }
+
   async function run() {
     var q = $('#bpl-q').value.trim(); if (!q) return;
+    stopRefresh();
     tpl = loadTpl();
     updateBadge();
     res = []; render(); lastTs = new Date().toLocaleString('vi-VN');
@@ -782,6 +832,7 @@
       });
       await Promise.all(accountTasks);
       $('#bpl-log').textContent = 'Dữ liệu lúc ' + lastTs;
+      startRefresh(q);
     } catch (e) { $('#bpl-log').textContent = 'Lỗi: ' + e.message; }
   }
   function copyText(t) {
